@@ -69,7 +69,9 @@ final class EdgeDockController {
 
         updateHostingView(with: newGeometry, items: items)
 
-        triggerPanel.setFrame(newGeometry.triggerFrame, display: true)
+        if triggerPanel.frame != newGeometry.triggerFrame {
+            triggerPanel.setFrame(newGeometry.triggerFrame, display: true)
+        }
 
         if config.autoHide {
             triggerPanel.orderFrontRegardless()
@@ -78,8 +80,9 @@ final class EdgeDockController {
                 dockPanel.orderFrontRegardless()
                 startGlobalMouseMonitor()
             } else {
+                // Keep hidden panel ordered out at rest so WindowServer doesn't composite it
                 dockPanel.setFrame(newGeometry.hiddenFrame, display: false)
-                dockPanel.orderFrontRegardless()
+                dockPanel.orderOut(nil)
                 stopGlobalMouseMonitor()
             }
         } else {
@@ -217,6 +220,9 @@ final class EdgeDockController {
 
     private func revealAnimated() {
         guard let geometry, settings.configuration(for: side).isEnabled else { return }
+        if !dockPanel.isVisible {
+            dockPanel.setFrame(geometry.hiddenFrame, display: false)
+        }
         isRevealed = true
         dockPanel.orderFrontRegardless()
         startGlobalMouseMonitor()
@@ -253,11 +259,18 @@ final class EdgeDockController {
         isRevealed = false
         stopGlobalMouseMonitor()
 
-        NSAnimationContext.runAnimationGroup { context in
+        NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.16
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             dockPanel.animator().setFrame(geometry.hiddenFrame, display: true)
-        }
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      !self.isRevealed,
+                      self.settings.configuration(for: self.side).autoHide else { return }
+                self.dockPanel.orderOut(nil)
+            }
+        })
     }
 
     private func isCursorInsideActiveZone() -> Bool {
@@ -275,7 +288,7 @@ final class EdgeDockController {
     private func startGlobalMouseMonitor() {
         guard globalMouseMonitor == nil else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, self.isRevealed, self.settings.configuration(for: self.side).autoHide else { return }
                 if self.isCursorInsideActiveZone() {
                     self.hideTimer?.invalidate()

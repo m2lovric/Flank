@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updatePopoverContent()
             },
             onRefreshDock: { [weak self] in
-                self?.dockService.reloadPinnedAndItems()
+                self?.dockService.reloadPinnedAndItems(force: true)
                 self?.displayManager.refresh()
             },
             onQuit: {
@@ -93,31 +93,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func bindState() {
-        settings.objectWillChange
-            .receive(on: RunLoop.main)
+        settings.$left
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.updateStatusIcon()
-                    self?.refreshDocks()
-                }
+                guard let self else { return }
+                self.updateStatusIcon()
+                self.leftDockController.update(layout: self.displayManager.layout)
+            }
+            .store(in: &cancellables)
+
+        settings.$right
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updateStatusIcon()
+                self.rightDockController.update(layout: self.displayManager.layout)
+            }
+            .store(in: &cancellables)
+
+        settings.$iconSize
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshDocks()
+            }
+            .store(in: &cancellables)
+
+        settings.$magnificationEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshDocks()
             }
             .store(in: &cancellables)
 
         displayManager.$layout
-            .receive(on: RunLoop.main)
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshAll()
-                }
+                self?.refreshAll()
             }
             .store(in: &cancellables)
 
         dockService.$items
-            .receive(on: RunLoop.main)
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshDocks()
-                }
+                self?.refreshDocks()
             }
             .store(in: &cancellables)
     }

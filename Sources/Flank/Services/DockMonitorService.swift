@@ -14,11 +14,19 @@ final class DockMonitorService: ObservableObject {
     private var prefsSource: DispatchSourceFileSystemObject?
     private var prefsFileDescriptor: Int32 = -1
     private var pendingReloadWorkItem: DispatchWorkItem?
+    private var lastDockPlistSignature: DockPlistSignature?
+    private var cachedTrashFull = false
+    private var trashAccessDenied = false
 
     private let selfBundleIdentifier: String? = Bundle.main.bundleIdentifier
 
+    private struct DockPlistSignature: Equatable {
+        let modificationDate: Date?
+        let fileSize: UInt64
+    }
+
     init() {
-        reloadPinnedAndItems()
+        reloadPinnedAndItems(force: true)
         observeWorkspace()
         watchDockPreferences()
     }
@@ -31,8 +39,19 @@ final class DockMonitorService: ObservableObject {
         pendingReloadWorkItem?.cancel()
     }
 
-    func reloadPinnedAndItems() {
-        pinnedApps = DockPlistParser.loadPinnedApps(validateExists: true)
+    /// Reloads pinned apps from `com.apple.dock.plist` only when the file's
+    /// modification date or size actually changed (unless `force` is true).
+    func reloadPinnedAndItems(force: Bool = false) {
+        let plistURL = DockPlistParser.defaultPlistURL
+        let currentSignature = readPlistSignature(for: plistURL)
+
+        if !force, let currentSignature, currentSignature == lastDockPlistSignature {
+            return
+        }
+
+        lastDockPlistSignature = currentSignature
+        pinnedApps = DockPlistParser.loadPinnedApps(from: plistURL, validateExists: true)
+        refreshTrashState(force: force)
         rebuildItems()
     }
 
@@ -49,15 +68,15 @@ final class DockMonitorService: ObservableObject {
                 )
             }
 
-        let trashFull = detectTrashFull()
         let built = DockItemsBuilder.build(
             pinnedApps: pinnedApps,
             runningApps: running,
             selfBundleIdentifier: selfBundleIdentifier,
-            isTrashFull: trashFull
+            isTrashFull: cachedTrashFull
         )
         if built != items {
             items = built
+            pruneIconCacheIfNeeded()
         }
     }
 
@@ -215,18 +234,53 @@ final class DockMonitorService: ObservableObject {
         pendingReloadWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                self?.reloadPinnedAndItems()
+                self?.reloadPinnedAndItems(force: false)
             }
         }
         pendingReloadWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func detectTrashFull() -> Bool {
-        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: trashURL.path) else {
-            return false
+    private func readPlistSignature(for url: URL) -> DockPlistSignature? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return nil
         }
-        return contents.contains { $0 != ".DS_Store" }
+        let modDate = attrs[.modificationDate] as? Date
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return DockPlistSignature(modificationDate: modDate, fileSize: fileSize)
+    }
+
+    private func refreshTrashState(force: Bool) {
+        if trashAccessDenied && !force {
+            return
+        }
+        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        do {
+            let contents = try FileManager.default.contentsOfDirectory(atPath: trashURL.path)
+            trashAccessDenied = false
+            cachedTrashFull = contents.contains { $0 != ".DS_Store" }
+        } catch {
+            // Avoid nagging repeatedly if macOS denies Trash access
+            trashAccessDenied = true
+            cachedTrashFull = false
+        }
+    }
+
+    private func pruneIconCacheIfNeeded() {
+        guard iconCache.count > 64 else { return }
+        var keep = Set<String>([
+            "system:trash:full",
+            "system:trash:empty",
+            DockItemsBuilder.finderURL.path
+        ])
+        for item in items {
+            if let path = item.url?.standardizedFileURL.path {
+                keep.insert(path)
+            }
+            if let bid = item.bundleIdentifier {
+                keep.insert(bid)
+            }
+        }
+        iconCache = iconCache.filter { keep.contains($0.key) }
     }
 }
