@@ -13,7 +13,10 @@ final class DockMonitorService: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var prefsSource: DispatchSourceFileSystemObject?
     private var prefsFileDescriptor: Int32 = -1
+    private var trashSource: DispatchSourceFileSystemObject?
+    private var trashFileDescriptor: Int32 = -1
     private var pendingReloadWorkItem: DispatchWorkItem?
+    private var pendingTrashWorkItem: DispatchWorkItem?
     private var lastDockPlistSignature: DockPlistSignature?
     private var cachedTrashFull = false
     private var trashAccessDenied = false
@@ -23,12 +26,14 @@ final class DockMonitorService: ObservableObject {
     private struct DockPlistSignature: Equatable {
         let modificationDate: Date?
         let fileSize: UInt64
+        let inode: UInt64?
     }
 
     init() {
         reloadPinnedAndItems(force: true)
         observeWorkspace()
         watchDockPreferences()
+        watchTrashDirectory()
     }
 
     deinit {
@@ -36,7 +41,9 @@ final class DockMonitorService: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         prefsSource?.cancel()
+        trashSource?.cancel()
         pendingReloadWorkItem?.cancel()
+        pendingTrashWorkItem?.cancel()
     }
 
     /// Reloads pinned apps from `com.apple.dock.plist` only when the file's
@@ -125,21 +132,32 @@ final class DockMonitorService: ObservableObject {
         case .trash:
             openTrash()
         case .finder:
-            if let finder = runningApplication(for: item) {
-                finder.activate(options: [])
-            } else {
-                NSWorkspace.shared.openApplication(at: DockItemsBuilder.finderURL, configuration: .init())
+            let running = runningApplication(for: item)
+            if let running, running.isHidden {
+                running.unhide()
+            }
+            // Using openApplication from a non-activating panel sends the reopen event
+            // and reliably grants focus + raises windows across displays and Spaces.
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: DockItemsBuilder.finderURL, configuration: config) { app, _ in
+                guard let target = app ?? running else { return }
+                target.activate(options: [.activateAllWindows])
             }
         case .application:
-            if let running = runningApplication(for: item) {
-                if running.isHidden {
-                    running.unhide()
-                }
-                running.activate(options: [])
-            } else if let url = item.url {
+            let running = runningApplication(for: item)
+            if let running, running.isHidden {
+                running.unhide()
+            }
+            if let url = item.url {
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
-                NSWorkspace.shared.openApplication(at: url, configuration: config)
+                NSWorkspace.shared.openApplication(at: url, configuration: config) { app, _ in
+                    let target = app ?? running
+                    target?.activate(options: [.activateAllWindows])
+                }
+            } else if let running {
+                running.activate(options: [.activateAllWindows])
             }
         case .separator:
             break
@@ -161,10 +179,16 @@ final class DockMonitorService: ObservableObject {
 
     func openTrash() {
         let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-        if FileManager.default.fileExists(atPath: trashURL.path) {
-            NSWorkspace.shared.open(trashURL)
-        } else if let fallback = URL(string: "file:///Users/") {
-            NSWorkspace.shared.open(fallback)
+        guard FileManager.default.fileExists(atPath: trashURL.path),
+              NSWorkspace.shared.open(trashURL) else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Couldn't Open Trash"
+            alert.informativeText = "macOS denied access or the Trash folder could not be opened. Check System Settings → Privacy & Security if this persists."
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
         }
     }
 
@@ -205,6 +229,9 @@ final class DockMonitorService: ObservableObject {
     }
 
     private func watchDockPreferences() {
+        // Watch the parent directory rather than the plist FD directly because `cfprefsd`
+        // replaces `com.apple.dock.plist` atomically (new inode on every save).
+        // `readPlistSignature` filters out unrelated preference writes via a single stat().
         let prefsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences")
             .path
@@ -230,6 +257,58 @@ final class DockMonitorService: ObservableObject {
         prefsSource = source
     }
 
+    private func watchTrashDirectory() {
+        trashSource?.cancel()
+        trashSource = nil
+        trashFileDescriptor = -1
+
+        let trashPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".Trash")
+            .path
+
+        let fd = open(trashPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        trashFileDescriptor = fd
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: .main
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let source else { return }
+            let flags = source.data
+            Task { @MainActor in
+                guard let self else { return }
+                self.scheduleTrashRefresh()
+                if flags.contains(.delete) || flags.contains(.rename) {
+                    self.watchTrashDirectory()
+                }
+            }
+        }
+        source.setCancelHandler { [fd] in
+            close(fd)
+        }
+        source.resume()
+        trashSource = source
+    }
+
+    private func scheduleTrashRefresh() {
+        pendingTrashWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let previous = self.cachedTrashFull
+                self.refreshTrashState(force: false)
+                if self.cachedTrashFull != previous {
+                    self.rebuildItems()
+                }
+            }
+        }
+        pendingTrashWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
     private func schedulePinnedReload() {
         pendingReloadWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -247,7 +326,8 @@ final class DockMonitorService: ObservableObject {
         }
         let modDate = attrs[.modificationDate] as? Date
         let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        return DockPlistSignature(modificationDate: modDate, fileSize: fileSize)
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        return DockPlistSignature(modificationDate: modDate, fileSize: fileSize, inode: inode)
     }
 
     private func refreshTrashState(force: Bool) {

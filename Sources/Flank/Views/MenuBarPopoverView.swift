@@ -6,7 +6,10 @@ struct MenuBarPopoverView: View {
     let layout: MonitorLayout
     let launchAtLoginEnabled: Bool
     let launchAtLoginAvailable: Bool
+    var launchAtLoginRequiresApproval: Bool = false
+    var launchAtLoginError: String? = nil
     var onToggleLaunchAtLogin: (Bool) -> Void
+    var onOpenLoginItemsSettings: () -> Void = {}
     var onRefreshDock: () -> Void
     var onQuit: () -> Void
 
@@ -138,6 +141,35 @@ struct MenuBarPopoverView: View {
                     .controlSize(.mini)
                     .disabled(!launchAtLoginAvailable)
                     .opacity(launchAtLoginAvailable ? 1.0 : 0.5)
+                }
+
+                if launchAtLoginRequiresApproval {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                        Text("Approval needed in Login Items.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open") {
+                            onOpenLoginItemsSettings()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                } else if let launchAtLoginError, !launchAtLoginError.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                            .padding(.top, 1)
+                        Text(launchAtLoginError)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 

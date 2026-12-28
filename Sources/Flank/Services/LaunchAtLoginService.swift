@@ -6,6 +6,8 @@ import ServiceManagement
 final class LaunchAtLoginService: ObservableObject {
     @Published private(set) var isEnabled: Bool = false
     @Published private(set) var isAvailable: Bool = false
+    @Published private(set) var requiresApproval: Bool = false
+    @Published private(set) var lastError: String?
 
     init() {
         // SMAppService.mainApp requires running from an .app bundle.
@@ -16,13 +18,20 @@ final class LaunchAtLoginService: ObservableObject {
     func refresh() {
         guard isAvailable else {
             isEnabled = false
+            requiresApproval = false
             return
         }
-        isEnabled = SMAppService.mainApp.status == .enabled
+        let status = SMAppService.mainApp.status
+        isEnabled = status == .enabled
+        requiresApproval = status == .requiresApproval
     }
 
     func setEnabled(_ enabled: Bool) {
-        guard isAvailable else { return }
+        guard isAvailable else {
+            lastError = "Install Flank.app to enable Launch at Login."
+            return
+        }
+        lastError = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -30,8 +39,12 @@ final class LaunchAtLoginService: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            // Silently reflect actual status on error
+            lastError = error.localizedDescription
         }
         refresh()
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 }

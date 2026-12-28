@@ -161,6 +161,7 @@ final class EdgeDockController {
         isRevealed = false
         isHoveringPill = false
         isHoveringTrigger = false
+        isContextMenuOpen = false
         dockPanel.orderOut(nil)
         triggerPanel.orderOut(nil)
     }
@@ -220,6 +221,7 @@ final class EdgeDockController {
 
     private func revealAnimated() {
         guard let geometry, settings.configuration(for: side).isEnabled else { return }
+        cancelTimers()
         if !dockPanel.isVisible {
             dockPanel.setFrame(geometry.hiddenFrame, display: false)
         }
@@ -264,7 +266,7 @@ final class EdgeDockController {
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             dockPanel.animator().setFrame(geometry.hiddenFrame, display: true)
         }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
+            Self.runOnMainActor {
                 guard let self,
                       !self.isRevealed,
                       self.settings.configuration(for: self.side).autoHide else { return }
@@ -288,7 +290,7 @@ final class EdgeDockController {
     private func startGlobalMouseMonitor() {
         guard globalMouseMonitor == nil else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            MainActor.assumeIsolated {
+            Self.runOnMainActor {
                 guard let self, self.isRevealed, self.settings.configuration(for: self.side).autoHide else { return }
                 if self.isCursorInsideActiveZone() {
                     self.hideTimer?.invalidate()
@@ -298,6 +300,16 @@ final class EdgeDockController {
                     self.isHoveringTrigger = false
                     self.scheduleHideIfAppropriate()
                 }
+            }
+        }
+    }
+
+    private nonisolated static func runOnMainActor(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(work)
+        } else {
+            Task { @MainActor in
+                work()
             }
         }
     }

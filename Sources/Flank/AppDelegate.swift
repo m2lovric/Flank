@@ -64,9 +64,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             layout: displayManager.layout,
             launchAtLoginEnabled: launchAtLoginService.isEnabled,
             launchAtLoginAvailable: launchAtLoginService.isAvailable,
+            launchAtLoginRequiresApproval: launchAtLoginService.requiresApproval,
+            launchAtLoginError: launchAtLoginService.lastError,
             onToggleLaunchAtLogin: { [weak self] enabled in
                 self?.launchAtLoginService.setEnabled(enabled)
                 self?.updatePopoverContent()
+            },
+            onOpenLoginItemsSettings: { [weak self] in
+                self?.launchAtLoginService.openLoginItemsSettings()
             },
             onRefreshDock: { [weak self] in
                 self?.dockService.reloadPinnedAndItems(force: true)
